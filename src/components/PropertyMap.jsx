@@ -38,18 +38,18 @@ const mapStyles = {
     url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}",
     attribution:
       'Sources: Esri, Maxar, Earthstar Geographics, and the GIS User Community',
-    focusZoom: 22,
-    maxNativeZoom: 20,
-    maxZoom: 22,
+    focusZoom: 18,
+    maxNativeZoom: 18,
+    maxZoom: 20,
   },
   terrain: {
     label: "Terrain",
     url: "https://server.arcgisonline.com/ArcGIS/rest/services/World_Topo_Map/MapServer/tile/{z}/{y}/{x}",
     attribution:
       'Sources: Esri, HERE, Garmin, Intermap, INCREMENT P, GEBCO, USGS, FAO, NPS, NRCan, GeoBase, IGN, Kadaster NL, Ordnance Survey, Esri Japan, METI, Mapwithyou, NOSTRA, &copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors, and the GIS User Community',
-    focusZoom: 20,
-    maxNativeZoom: 20,
-    maxZoom: 22,
+    focusZoom: 18,
+    maxNativeZoom: 18,
+    maxZoom: 20,
   },
 };
 
@@ -468,10 +468,13 @@ function buildViewportBounds({ preview, propertyContext, roofSelection, gardenZo
     }
   }
 
-  if (mode === "solar" && roofSelection?.geometry) {
-    const roofBounds = buildPositionsBounds([
-      buildLeafletPositions(roofSelection.geometry),
-    ]);
+  if (mode === "solar" && (roofSelection?.planes?.length || roofSelection?.geometry)) {
+    const roofBounds = buildPositionsBounds(
+      (roofSelection?.planes?.length
+        ? roofSelection.planes.map((plane) => buildLeafletPositions(plane.geometry || []))
+        : [buildLeafletPositions(roofSelection.geometry)])
+        .filter((positions) => positions.length),
+    );
     if (roofBounds) {
       return roofBounds;
     }
@@ -589,6 +592,7 @@ export default function PropertyMap({
   mode,
   isLocating,
   roofSelection,
+  selectedRoofPlaneId,
   propertyContext,
   gardenZones,
   selectedGardenZoneId,
@@ -601,11 +605,14 @@ export default function PropertyMap({
   onFinishDrawing,
   onCancelDrawing,
   onClearRoof,
+  onSelectRoofPlane,
+  onRemoveSelectedRoofPlane,
   onSelectGardenZone,
   onRemoveSelectedGardenZone,
   onClearGardenZones,
 }) {
   const [styleId, setStyleId] = useState(() => getDefaultStyleId(mode));
+  const [showParcelIntelligence, setShowParcelIntelligence] = useState(true);
   const [showContextEnvelope, setShowContextEnvelope] = useState(false);
   const [showPlanningCore, setShowPlanningCore] = useState(false);
   const [showBuildingContext, setShowBuildingContext] = useState(false);
@@ -617,14 +624,23 @@ export default function PropertyMap({
 
   useEffect(() => {
     setStyleId(getDefaultStyleId(mode));
+    setShowParcelIntelligence(true);
     setShowContextEnvelope(false);
     setShowPlanningCore(false);
     setShowBuildingContext(false);
   }, [mode]);
 
+  useEffect(() => {
+    if (preview && (isSolarMode || isGardenMode)) {
+      setStyleId("satellite");
+    }
+  }, [isGardenMode, isSolarMode, preview]);
+
   const showPreviewBounds = useMemo(() => shouldUsePreviewBounds(preview), [preview]);
   const shouldRenderPreviewBounds = showPreviewBounds && !isGardenMode;
+  const parcelIntelligence = propertyContext?.parcel_intelligence || null;
   const highlightedBuildingId =
+    parcelIntelligence?.primary_structure?.building_id ||
     propertyContext?.roof_capacity_context?.candidate_building_id ||
     propertyContext?.building_context?.nearest_building?.id ||
     null;
@@ -641,10 +657,7 @@ export default function PropertyMap({
   }, [preview, shouldRenderPreviewBounds]);
 
   const draftPositions = useMemo(() => buildLeafletPositions(drawingPoints), [drawingPoints]);
-  const roofPositions = useMemo(
-    () => buildLeafletPositions(roofSelection?.geometry || []),
-    [roofSelection],
-  );
+  const roofPlanes = roofSelection?.planes || [];
   const propertyContextBounds = useMemo(() => {
     const bounds = isGardenMode
       ? propertyContext?.parcel_context?.bounds || propertyContext?.match_envelope?.bounds
@@ -669,6 +682,14 @@ export default function PropertyMap({
       [bounds.north, bounds.east],
     ];
   }, [propertyContext]);
+  const parcelPositions = useMemo(
+    () => buildLeafletPositions(parcelIntelligence?.parcel?.geometry || []),
+    [parcelIntelligence],
+  );
+  const primaryStructurePositions = useMemo(
+    () => buildLeafletPositions(parcelIntelligence?.primary_structure?.geometry || []),
+    [parcelIntelligence],
+  );
 
   const selectedGardenZone =
     gardenZones.find((zone) => zone.id === selectedGardenZoneId) || gardenZones[0] || null;
@@ -676,6 +697,8 @@ export default function PropertyMap({
   const mappedCanopyCount = propertyContext?.canopy_context?.canopy_count || 0;
   const sitingCoreAreaSquareFeet = Math.round(propertyContext?.parcel_context?.planning_core_area_sq_ft || 0);
   const hasMappedObstructionContext = mappedBuildingCount > 0 || mappedCanopyCount > 0;
+  const selectedRoofPlane =
+    roofPlanes.find((plane) => plane.id === selectedRoofPlaneId) || roofPlanes[0] || null;
 
   return (
     <section className="panel map-panel">
@@ -730,14 +753,25 @@ export default function PropertyMap({
         {isSolarMode ? (
           <>
             {!isDrawing ? (
-              <button
-                type="button"
-                className="primary-button"
-                onClick={onStartRoofDrawing}
-                disabled={!preview}
-              >
-                Draw roof area
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="primary-button"
+                  onClick={onStartRoofDrawing}
+                  disabled={!preview}
+                >
+                  {roofPlanes.length ? "Add roof plane" : "Draw roof plane"}
+                </button>
+                {selectedRoofPlane ? (
+                  <button
+                    type="button"
+                    className="ghost-button"
+                    onClick={() => onRemoveSelectedRoofPlane(selectedRoofPlane.id)}
+                  >
+                    Remove selected plane
+                  </button>
+                ) : null}
+              </>
             ) : (
               <>
                 <button
@@ -746,7 +780,7 @@ export default function PropertyMap({
                   onClick={onFinishDrawing}
                   disabled={drawingPoints.length < 3}
                 >
-                  Finish roof area
+                  Finish roof plane
                 </button>
                 <button type="button" className="secondary-button" onClick={onCancelDrawing}>
                   Cancel
@@ -756,7 +790,7 @@ export default function PropertyMap({
 
             {roofSelection ? (
               <button type="button" className="ghost-button" onClick={onClearRoof}>
-                Clear roof
+                Clear roof layout
               </button>
             ) : null}
           </>
@@ -811,15 +845,24 @@ export default function PropertyMap({
                 drawingTarget === "roof" ? "roof plane" : "garden zone"
               }.`
             : isSolarMode
-              ? "Locate the property, then draw the usable roof plane."
+              ? roofPlanes.length
+                ? "Draw each roof face as its own plane, then tune setbacks on the selected plane."
+                : "Locate the property, then draw the first usable roof plane."
               : isSpaceWeatherMode
                 ? "Locate the property, then review live space weather and surface sunlight."
                 : "Locate the property, then draw real yard zones."}
         </span>
       </div>
 
-      {isGardenMode && propertyContext ? (
+      {propertyContext ? (
         <div className="map-context-row">
+          <button
+            type="button"
+            className={`map-style-button ${showParcelIntelligence ? "map-style-button-active" : ""}`}
+            onClick={() => setShowParcelIntelligence((current) => !current)}
+          >
+            {showParcelIntelligence ? "Hide parcel ID" : "Show parcel ID"}
+          </button>
           <button
             type="button"
             className={`map-style-button ${showContextEnvelope ? "map-style-button-active" : ""}`}
@@ -842,10 +885,12 @@ export default function PropertyMap({
             {showBuildingContext ? "Hide buildings" : "Show buildings"}
           </button>
           <span className="map-context-copy">
-            {hasMappedObstructionContext
-              ? `${mappedBuildingCount} mapped buildings · ${mappedCanopyCount} canopy features`
-              : "No mapped buildings or canopy in this context slice"}{" "}
-            · {sitingCoreAreaSquareFeet} sq ft siting core
+            {parcelIntelligence?.primary_structure
+              ? `Primary structure confidence ${parcelIntelligence.primary_structure.confidence_score}%`
+              : hasMappedObstructionContext
+                ? `${mappedBuildingCount} mapped buildings · ${mappedCanopyCount} canopy features`
+                : "No mapped buildings or canopy in this context slice"}
+            {isGardenMode ? ` · ${sitingCoreAreaSquareFeet} sq ft siting core` : ""}
           </span>
         </div>
       ) : null}
@@ -907,6 +952,51 @@ export default function PropertyMap({
             />
           ) : null}
 
+          {showParcelIntelligence && parcelPositions.length ? (
+            <Polygon
+              positions={parcelPositions}
+              pathOptions={{
+                color: "#f2ab27",
+                fillColor: "#f2ab27",
+                fillOpacity: 0.07,
+                weight: 3,
+              }}
+            >
+              <Popup>
+                <strong>{parcelIntelligence?.parcel?.label || "Parcel candidate"}</strong>
+                <br />
+                {parcelIntelligence?.parcel?.area_square_feet
+                  ? `${Math.round(parcelIntelligence.parcel.area_square_feet).toLocaleString()} sq ft candidate area`
+                  : "Candidate parcel area unavailable"}
+                <br />
+                Boundary is not cadastral-certified.
+              </Popup>
+            </Polygon>
+          ) : null}
+
+          {showParcelIntelligence && primaryStructurePositions.length ? (
+            <Polygon
+              positions={primaryStructurePositions}
+              pathOptions={{
+                color: "#1f9d68",
+                fillColor: "#1f9d68",
+                fillOpacity: 0.2,
+                weight: 4,
+              }}
+            >
+              <Popup>
+                <strong>Primary structure candidate</strong>
+                <br />
+                Confidence {parcelIntelligence?.primary_structure?.confidence_score || 0}%
+                <br />
+                {parcelIntelligence?.primary_structure?.kind || "building"} ·{" "}
+                {parcelIntelligence?.primary_structure?.footprint_area_square_feet
+                  ? `${Math.round(parcelIntelligence.primary_structure.footprint_area_square_feet).toLocaleString()} sq ft footprint`
+                  : "footprint area unavailable"}
+              </Popup>
+            </Polygon>
+          ) : null}
+
           {showBuildingContext
             ? (propertyContext?.building_context?.nearby_buildings || []).map((building) => (
                 <Polygon
@@ -937,16 +1027,43 @@ export default function PropertyMap({
               ))
             : null}
 
-          {isSolarMode && roofSelection ? (
-            <Polygon
-              positions={roofPositions}
-              pathOptions={{ color: "#f2ab27", fillColor: "#f2ab27", fillOpacity: 0.18, weight: 3 }}
-            >
-              <Tooltip permanent direction="center">
-                Roof area
-              </Tooltip>
-            </Polygon>
-          ) : null}
+          {isSolarMode
+            ? roofPlanes.map((plane) => {
+                const planePositions = buildLeafletPositions(plane.geometry || []);
+                const isSelected = plane.id === selectedRoofPlane?.id;
+                return (
+                  <Polygon
+                    key={plane.id}
+                    positions={planePositions}
+                    pathOptions={{
+                      color: isSelected ? "#d17623" : "#f2ab27",
+                      fillColor: "#f2ab27",
+                      fillOpacity: isSelected ? 0.24 : 0.14,
+                      weight: isSelected ? 4 : 3,
+                      dashArray: isSelected ? undefined : "6 4",
+                    }}
+                    eventHandlers={{
+                      click() {
+                        onSelectRoofPlane(plane.id);
+                      },
+                    }}
+                  >
+                    <Tooltip permanent direction="center">
+                      {plane.name}
+                    </Tooltip>
+                    <Popup>
+                      <strong>{plane.name}</strong>
+                      <br />
+                      {plane.facingLabel} facing
+                      <br />
+                      {plane.areaSquareFeet} sq ft gross
+                      <br />
+                      {plane.usableAreaSquareFeet} sq ft usable after {plane.setbackFeet} ft setbacks
+                    </Popup>
+                  </Polygon>
+                );
+              })
+            : null}
 
           {isGardenMode
             ? gardenZones.map((zone, index) => (
@@ -1059,7 +1176,15 @@ export default function PropertyMap({
         {styleId === "terrain" ? (
           <span className="map-note">
             Terrain is contextual only. Use it to read slope and surrounding relief, then switch
-            back to Satellite or Street for exact zone placement.
+            back to Satellite or Street for exact zone placement. Some terrain tiles draw
+            lot-line reference marks, but those are basemap artwork rather than parcel geometry the
+            app can query.
+          </span>
+        ) : null}
+        {propertyContext?.parcel_intelligence ? (
+          <span className="map-note">
+            Yellow marks the parcel candidate and green marks the scored primary structure. These
+            are property-identity cues, not certified cadastral boundaries.
           </span>
         ) : null}
         {isGardenMode && propertyContext ? (

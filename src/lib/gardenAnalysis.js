@@ -81,7 +81,7 @@ export const shadeProfileOptions = [
 ];
 
 export const gardenAnalysisModelNote =
-  "First-pass open-sky estimate based on latitude and zone placement on the lot. Trees, fences, nearby buildings, and parcel-certified boundaries are not modeled yet.";
+  "First-pass open-sky estimate based on latitude, monthly climate sunlight, and zone placement on the lot. Trees and nearby buildings are modeled from mapped context when available, but parcel-certified boundaries and tree-perfect shade geometry are not modeled yet.";
 
 const obstructionWeightByDirection = {
   north: { winter: 0.08, shoulder: 0.05, summer: 0.03 },
@@ -758,6 +758,47 @@ function averageValues(monthlyValues, monthKeys) {
     : 0;
 }
 
+function buildCloudAdjustment(propertyClimate, latitude) {
+  const monthlyRadiation = propertyClimate?.monthly_shortwave_radiation_kwh_m2 || {};
+  const entries = Object.entries(monthlyRadiation).filter(([, value]) => Number(value) > 0);
+  if (!entries.length) {
+    return {
+      available: false,
+      source: null,
+      monthlyFactors: {},
+      summary: "Historical cloud-adjusted sunlight is unavailable, so zone light uses the geometric open-sky model.",
+    };
+  }
+
+  const monthlyFactors = Object.fromEntries(
+    monthDefinitions.map(({ key, dayOfYear }) => {
+      const radiation = Number(monthlyRadiation[key] || 0);
+      const dayLengthHours = getDayLengthHours(latitude, dayOfYear);
+      const noonAltitude = getNoonAltitude(latitude, getSolarDeclination(dayOfYear));
+      const clearSkyPotential = Math.max(
+        2.2,
+        dayLengthHours * Math.sin(degreesToRadians(noonAltitude)) * 0.78,
+      );
+      const atmosphericTransmission = clamp(radiation / clearSkyPotential, 0.35, 0.9);
+      const cloudFactor = clamp(0.72 + (atmosphericTransmission - 0.5) * 0.5, 0.62, 0.96);
+
+      return [key, round(cloudFactor, 2)];
+    }),
+  );
+  const growingSeasonFactor = averageValues(monthlyFactors, ["04", "05", "06", "07", "08", "09"]);
+
+  return {
+    available: true,
+    source: propertyClimate.source || "property-climate",
+    monthlyFactors,
+    growingSeasonFactor,
+    summary: `Historical shortwave radiation adjusts zone sun hours for typical cloudiness, with a growing-season light availability factor near ${round(
+      growingSeasonFactor * 100,
+      0,
+    )}%.`,
+  };
+}
+
 function getBestMonth(monthlySunHours) {
   return monthDefinitions.reduce((bestMonth, month) => {
     const value = monthlySunHours[month.key] ?? 0;
@@ -788,14 +829,25 @@ function getLowestMonth(monthlySunHours) {
   }, null);
 }
 
-function buildContextAdjustedSunHours(zone, propertyContext, openSkyMonthlySunHours) {
+function buildContextAdjustedSunHours(zone, propertyContext, propertyClimate, openSkyMonthlySunHours) {
   const buildings = propertyContext?.building_context?.nearby_buildings || [];
-  const canopyFeatures = propertyContext?.canopy_context?.nearby_canopy || [];
+  const treeCanopyContext = propertyContext?.tree_canopy_context || propertyContext?.canopy_context || {};
+  const canopyFeatures = treeCanopyContext?.nearby_canopy || [];
   const zoneLatitude = zone.centroid?.lat;
   const zoneLongitude = zone.centroid?.lng;
   const terrainBias = getTerrainBias(propertyContext);
   const observedShadeProfile = getShadeProfileDefinition(zone?.observedShadeProfile);
   const mappedCanopyRead = buildMappedCanopyRead(zone, canopyFeatures);
+  const cloudAdjustment = buildCloudAdjustment(
+    propertyClimate,
+    zoneLatitude ?? propertyClimate?.latitude ?? 39.5,
+  );
+  const cloudAdjustedOpenSkyMonthlySunHours = Object.fromEntries(
+    Object.entries(openSkyMonthlySunHours).map(([monthKey, hours]) => [
+      monthKey,
+      round(hours * (cloudAdjustment.monthlyFactors[monthKey] || 1)),
+    ]),
+  );
 
   if (
     zoneLatitude == null ||
@@ -803,7 +855,7 @@ function buildContextAdjustedSunHours(zone, propertyContext, openSkyMonthlySunHo
     (!buildings.length && !canopyFeatures.length && observedShadeProfile.id === "auto")
   ) {
     const adjustedWithoutBuildings = Object.fromEntries(
-      Object.entries(openSkyMonthlySunHours).map(([monthKey, hours]) => {
+      Object.entries(cloudAdjustedOpenSkyMonthlySunHours).map(([monthKey, hours]) => {
         const seasonWeight = getMonthSeasonWeight(monthKey);
         return [monthKey, round(clamp(hours + terrainBias[seasonWeight], 0.5, hours + 0.3))];
       }),
@@ -812,6 +864,8 @@ function buildContextAdjustedSunHours(zone, propertyContext, openSkyMonthlySunHo
     return {
       monthlySunHours: adjustedWithoutBuildings,
       openSkyMonthlySunHours,
+      cloudAdjustedOpenSkyMonthlySunHours,
+      cloudAdjustment,
       totalPenaltyHours: 0,
       strongestBuilding: null,
       strongestCanopy: null,
@@ -841,7 +895,7 @@ function buildContextAdjustedSunHours(zone, propertyContext, openSkyMonthlySunHo
   const canopyFootprintPenaltyByMonth = {};
   const observedShadePenaltyByMonth = {};
   const adjustedMonthlySunHours = Object.fromEntries(
-    Object.entries(openSkyMonthlySunHours).map(([monthKey, baseHours]) => {
+    Object.entries(cloudAdjustedOpenSkyMonthlySunHours).map(([monthKey, baseHours]) => {
       const seasonWeight = getMonthSeasonWeight(monthKey);
       let monthPenalty = 0;
       let monthCanopyPenalty = 0;
@@ -961,6 +1015,8 @@ function buildContextAdjustedSunHours(zone, propertyContext, openSkyMonthlySunHo
   return {
     monthlySunHours: adjustedMonthlySunHours,
     openSkyMonthlySunHours,
+    cloudAdjustedOpenSkyMonthlySunHours,
+    cloudAdjustment,
     totalPenaltyHours: round(totalPenaltyHours, 2),
     strongestBuilding,
     strongestCanopy,
@@ -1017,11 +1073,12 @@ function buildSeasonalSummaries(monthlySunHours) {
   });
 }
 
-function analyzeGardenZone(zone, propertyPreview, propertyContext) {
+function analyzeGardenZone(zone, propertyPreview, propertyContext, propertyClimate) {
   const openSkyMonthlySunHours = buildMonthlySunHours(zone, propertyPreview);
   const contextAdjustment = buildContextAdjustedSunHours(
     zone,
     propertyContext,
+    propertyClimate,
     openSkyMonthlySunHours,
   );
   const parcelPlacement = buildParcelPlacement(zone, propertyContext);
@@ -1046,6 +1103,10 @@ function analyzeGardenZone(zone, propertyPreview, propertyContext) {
     "08",
     "09",
   ]);
+  const cloudAdjustedGrowingSeasonAverageSunHours = averageValues(
+    contextAdjustment.cloudAdjustedOpenSkyMonthlySunHours,
+    ["04", "05", "06", "07", "08", "09"],
+  );
   const bestMonth = getBestMonth(monthlySunHours);
   const lowestMonth = getLowestMonth(monthlySunHours);
   const southOffset = getSouthOffset(zone, propertyPreview);
@@ -1069,11 +1130,13 @@ function analyzeGardenZone(zone, propertyPreview, propertyContext) {
     analysis: {
       sunClass: getSunClass(growingSeasonAverageSunHours),
       openSkyMonthlySunHours,
+      cloudAdjustedOpenSkyMonthlySunHours: contextAdjustment.cloudAdjustedOpenSkyMonthlySunHours,
       monthlySunHours,
       seasonalSummaries: buildSeasonalSummaries(monthlySunHours),
       annualAverageSunHours,
       growingSeasonAverageSunHours,
       openSkyGrowingSeasonAverageSunHours,
+      cloudAdjustedGrowingSeasonAverageSunHours,
       bestMonth,
       lowestMonth,
       observedShadeProfile: contextAdjustment.observedShadeProfile,
@@ -1096,8 +1159,9 @@ function analyzeGardenZone(zone, propertyPreview, propertyContext) {
         canopyPenaltyByMonth: contextAdjustment.canopyPenaltyByMonth,
         canopyFootprintPenaltyByMonth: contextAdjustment.canopyFootprintPenaltyByMonth,
         observedShadePenaltyByMonth: contextAdjustment.observedShadePenaltyByMonth,
+        cloudAdjustment: contextAdjustment.cloudAdjustment,
         buildingCount: propertyContext?.building_context?.building_count || 0,
-        canopyCount: propertyContext?.canopy_context?.canopy_count || 0,
+        canopyCount: (propertyContext?.tree_canopy_context || propertyContext?.canopy_context)?.canopy_count || 0,
         mappedCanopyRead,
       },
       modelNote: contextModelNote,
@@ -1105,6 +1169,6 @@ function analyzeGardenZone(zone, propertyPreview, propertyContext) {
   };
 }
 
-export function analyzeGardenZones(gardenZones, propertyPreview, propertyContext = null) {
-  return gardenZones.map((zone) => analyzeGardenZone(zone, propertyPreview, propertyContext));
+export function analyzeGardenZones(gardenZones, propertyPreview, propertyContext = null, propertyClimate = null) {
+  return gardenZones.map((zone) => analyzeGardenZone(zone, propertyPreview, propertyContext, propertyClimate));
 }

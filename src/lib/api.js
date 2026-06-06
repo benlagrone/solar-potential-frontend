@@ -152,14 +152,35 @@ function normalizePanelEfficiency(panelEfficiency) {
   return clamp(Number(panelEfficiency || 0.2), 0.15, 0.27);
 }
 
+function getRoofPlanes(roofSelection) {
+  if (!roofSelection) {
+    return [];
+  }
+
+  if (Array.isArray(roofSelection.planes) && roofSelection.planes.length) {
+    return roofSelection.planes;
+  }
+
+  if (roofSelection.geometry) {
+    return [roofSelection];
+  }
+
+  return [];
+}
+
 function calculateRoofBackedSystemSize(roofSelection, panelEfficiency) {
   if (!roofSelection) {
     return null;
   }
 
-  if (roofSelection.areaSquareMeters) {
+  const roofPlanes = getRoofPlanes(roofSelection);
+  const usableAreaSquareMeters =
+    roofPlanes.reduce((total, plane) => total + Number(plane.usableAreaSquareMeters || 0), 0) ||
+    Number(roofSelection.usableAreaSquareMeters || roofSelection.areaSquareMeters || 0);
+
+  if (usableAreaSquareMeters) {
     const systemSizeKw =
-      roofSelection.areaSquareMeters *
+      usableAreaSquareMeters *
       normalizePanelEfficiency(panelEfficiency) *
       ROOF_COVERAGE_FACTOR;
 
@@ -217,6 +238,11 @@ function angularDistanceDegrees(left, right) {
   return Math.min(difference, 360 - difference);
 }
 
+function roofFaceOrientationFactor(azimuth) {
+  const difference = angularDistanceDegrees(azimuth, 180);
+  return Number((0.82 + 0.18 * ((180 - difference) / 180)).toFixed(3));
+}
+
 function calculateRoofCapacityBackedSystemSize(propertyContext, panelEfficiency) {
   const roofCapacityContext = propertyContext?.roof_capacity_context;
   if (!roofCapacityContext?.available) {
@@ -254,6 +280,11 @@ function buildDemoProductionModel({
   const normalizedPanelEfficiency = normalizePanelEfficiency(panelEfficiency);
   const siteContextAvailable = Boolean(propertyContext);
   const roofCapacityContext = propertyContext?.roof_capacity_context || null;
+  const roofPlanes = getRoofPlanes(roofSelection);
+  const roofPlaneLayoutActive =
+    sizingSource === "roof-geometry" &&
+    roofPlanes.length > 0 &&
+    (roofPlanes.length > 1 || roofPlanes.some((plane) => Number(plane.setbackAreaSquareFeet || 0) > 0));
   const obstructionRisk =
     propertyContext?.shade_context?.obstruction_risk ||
     propertyContext?.building_context?.obstruction_risk ||
@@ -301,33 +332,97 @@ function buildDemoProductionModel({
         : "Manual screening monthly model";
   const modelDescription =
     sizingSource === "roof-geometry"
-      ? "Uses month-by-month solar resource data, roof-backed DC sizing, inferred roof-facing assumptions, and first-pass site-context losses."
+      ? roofPlaneLayoutActive
+        ? "Uses month-by-month solar resource data, roof-plane DC sizing, per-plane facing assumptions, and first-pass site-context losses."
+        : "Uses month-by-month solar resource data, roof-backed DC sizing, inferred roof-facing assumptions, and first-pass site-context losses."
       : sizingSource === "roof-footprint"
         ? "Uses month-by-month solar resource data, a matched building footprint to infer usable roof capacity, footprint-derived roof-facing assumptions, and first-pass site-context losses."
-      : sizingSource === "address-context"
-        ? "Uses month-by-month solar resource data, address-level orientation and site-context assumptions, and the current system-size input until a roof polygon is drawn."
-        : "Uses month-by-month solar resource data, the current manual system-size input, and generic orientation and site-loss fallbacks until property context is saved.";
+        : sizingSource === "address-context"
+          ? "Uses month-by-month solar resource data, address-level orientation and site-context assumptions, and the current system-size input until a roof polygon is drawn."
+          : "Uses month-by-month solar resource data, the current manual system-size input, and generic orientation and site-loss fallbacks until property context is saved.";
   const lossFactors = {
     inverter: 0.96,
     electrical: 0.98,
     soiling: 0.97,
     availability: 0.99,
     temperature: resolveTemperatureFactor(avgAllSkyRadiation),
-    layout: roofSelection ? 0.96 : sizingSource === "roof-footprint" ? 0.93 : siteContextAvailable ? 0.92 : 0.9,
+    layout: roofPlaneLayoutActive ? 0.97 : roofSelection ? 0.96 : sizingSource === "roof-footprint" ? 0.93 : siteContextAvailable ? 0.92 : 0.9,
     site_context: siteLossFactor,
   };
-  const performanceRatio = Number(
+  if (roofPlaneLayoutActive) {
+    const orientationMixFactor = Number(
+      (
+        roofPlanes.reduce((total, plane) => {
+          const planeWeight = Number(plane.usableAreaSquareMeters || plane.areaSquareMeters || 0) || 1;
+          const assumedAzimuth = Number(plane.assumedAzimuth || 180);
+          return total + roofFaceOrientationFactor(assumedAzimuth) * planeWeight;
+        }, 0) /
+        (roofPlanes.reduce(
+          (total, plane) => total + (Number(plane.usableAreaSquareMeters || plane.areaSquareMeters || 0) || 1),
+          0,
+        ) || 1)
+      ).toFixed(3),
+    );
+    lossFactors.orientation_mix = orientationMixFactor;
+  }
+  let performanceRatio = Number(
     Object.values(lossFactors)
       .reduce((total, factor) => total * factor, 1)
       .toFixed(3),
   );
-  const monthlyProduction = Object.fromEntries(
-    Object.entries(monthlyAllSky).map(([month, radiation]) => {
-      const monthlyOutput =
-        Number(radiation || 0) * systemSizeKw * performanceRatio * (MONTH_DAY_COUNTS[month] || 30);
-      return [month, Number(monthlyOutput.toFixed(1))];
-    }),
-  );
+  let monthlyProduction = {};
+  if (roofPlaneLayoutActive) {
+    const staticPerformanceRatio =
+      lossFactors.inverter *
+      lossFactors.electrical *
+      lossFactors.soiling *
+      lossFactors.availability *
+      lossFactors.temperature *
+      lossFactors.layout;
+    const rawPlaneSystemSizes = roofPlanes.map(
+      (plane) =>
+        Number(plane.usableAreaSquareMeters || plane.areaSquareMeters || 0) *
+        normalizedPanelEfficiency *
+        ROOF_COVERAGE_FACTOR,
+    );
+    const rawTotalKw = rawPlaneSystemSizes.reduce((total, value) => total + value, 0);
+    const scalingFactor = rawTotalKw > 0 ? systemSizeKw / rawTotalKw : 1;
+    let weightedPlanePerformance = 0;
+    monthlyProduction = Object.fromEntries(
+      Object.entries(monthlyAllSky).map(([month, radiation]) => {
+        const monthlyOutput = roofPlanes.reduce((total, plane, index) => {
+          const planeSystemSizeKw = rawPlaneSystemSizes[index] * scalingFactor;
+          const planePerformanceRatio =
+            staticPerformanceRatio *
+            siteLossFactor *
+            roofFaceOrientationFactor(Number(plane.assumedAzimuth || 180));
+          weightedPlanePerformance += planePerformanceRatio * planeSystemSizeKw;
+          return (
+            total +
+            Number(radiation || 0) *
+              planeSystemSizeKw *
+              planePerformanceRatio *
+              (MONTH_DAY_COUNTS[month] || 30)
+          );
+        }, 0);
+
+        return [month, Number(monthlyOutput.toFixed(1))];
+      }),
+    );
+    performanceRatio = Number(
+      (
+        weightedPlanePerformance / ((systemSizeKw || 1) * Math.max(Object.keys(monthlyAllSky).length, 1))
+      ).toFixed(3),
+    );
+  } else {
+    monthlyProduction = Object.fromEntries(
+      Object.entries(monthlyAllSky).map(([month, radiation]) => {
+        const monthlyOutput =
+          Number(radiation || 0) * systemSizeKw * performanceRatio * (MONTH_DAY_COUNTS[month] || 30);
+        return [month, Number(monthlyOutput.toFixed(1))];
+      }),
+    );
+  }
   const monthlySavings = Object.fromEntries(
     Object.entries(monthlyProduction).map(([month, production]) => [
       month,
@@ -395,6 +490,16 @@ function buildDemoProductionModel({
     estimated_roof_area_square_feet: roofCapacityContext?.usable_roof_area_square_feet ?? null,
     estimated_roof_area_square_meters: roofCapacityContext?.usable_roof_area_square_meters ?? null,
     modeled_site_losses_percent: Number(((1 - siteLossFactor) * 100).toFixed(1)),
+    roof_plane_count: roofPlanes.length || (roofSelection ? 1 : 0),
+    gross_roof_area_square_feet: roofSelection?.areaSquareFeet ?? null,
+    gross_roof_area_square_meters: roofSelection?.areaSquareMeters ?? null,
+    usable_roof_area_square_feet:
+      roofSelection?.usableAreaSquareFeet ?? roofSelection?.areaSquareFeet ?? null,
+    usable_roof_area_square_meters:
+      roofSelection?.usableAreaSquareMeters ?? roofSelection?.areaSquareMeters ?? null,
+    setback_area_square_feet: roofSelection?.setbackAreaSquareFeet ?? 0,
+    setback_area_square_meters: roofSelection?.setbackAreaSquareMeters ?? 0,
+    roof_planes: roofPlanes,
     monthly_production: monthlyProduction,
     monthly_savings: monthlySavings,
     annual_production: annualProduction,
@@ -423,12 +528,24 @@ function buildDemoSolarAssumptions({
   productionModel,
 }) {
   const normalizedPanelEfficiency = normalizePanelEfficiency(panel_efficiency);
+  const roofPlaneCount = Number(productionModel?.roof_plane_count || getRoofPlanes(roofSelection).length || 0);
+  const usableRoofAreaSquareFeet = Number(
+    productionModel?.usable_roof_area_square_feet ??
+      roofSelection?.usableAreaSquareFeet ??
+      roofSelection?.areaSquareFeet ??
+      0,
+  );
+  const grossRoofAreaSquareFeet = Number(
+    roofSelection?.areaSquareFeet ?? productionModel?.gross_roof_area_square_feet ?? 0,
+  );
 
   return [
     sizingSource === "roof-geometry" && roofSelection
-      ? `System size uses the saved roof selection: ${systemSizeKw.toFixed(1)} kW from ${Math.round(
-          roofSelection.areaSquareFeet,
-        ).toLocaleString()} sq ft, ${(normalizedPanelEfficiency * 100).toFixed(0)}% panel efficiency, and a ${(
+      ? `System size uses ${roofPlaneCount || 1} saved roof plane${roofPlaneCount === 1 ? "" : "s"}: ${systemSizeKw.toFixed(1)} kW from ${Math.round(
+          usableRoofAreaSquareFeet,
+        ).toLocaleString()} usable sq ft${usableRoofAreaSquareFeet < grossRoofAreaSquareFeet ? ` inside ${Math.round(
+          grossRoofAreaSquareFeet,
+        ).toLocaleString()} gross drawn sq ft` : ""}, ${(normalizedPanelEfficiency * 100).toFixed(0)}% panel efficiency, and a ${(
           ROOF_COVERAGE_FACTOR * 100
         ).toFixed(0)}% roof coverage allowance.`
       : sizingSource === "roof-footprint"
@@ -462,10 +579,19 @@ function buildDemoSolarAssumptions({
 function buildDemoSolarConfidence({ matchQuality, sizingSource, roofSelection, productionModel }) {
   let score = 38;
   const factors = [];
+  const roofPlaneCount = Number(productionModel?.roof_plane_count || getRoofPlanes(roofSelection).length || 0);
 
   if (sizingSource === "roof-geometry" && roofSelection) {
     score += 22;
     factors.push("System size is derived from the saved roof geometry and panel efficiency.");
+    if (roofPlaneCount > 1) {
+      score += 4;
+      factors.push("Multiple roof planes are modeled separately instead of one blended roof bucket.");
+    }
+    if (Number(productionModel?.setback_area_square_feet || 0) > 0) {
+      score += 2;
+      factors.push("Roof setbacks reduce usable area before sizing and monthly production are calculated.");
+    }
   } else if (sizingSource === "roof-footprint") {
     score += 18;
     factors.push("System size is derived from a matched building footprint and assumed usable roof coverage.");
@@ -483,7 +609,9 @@ function buildDemoSolarConfidence({ matchQuality, sizingSource, roofSelection, p
     if (productionModel.site_context_available) {
       score += 5;
       factors.push(
-        sizingSource === "roof-footprint"
+        sizingSource === "roof-geometry" && roofPlaneCount > 1
+          ? "Plane-by-plane roof-facing assumptions plus nearby building, vegetation, and terrain context temper the production model."
+          : sizingSource === "roof-footprint"
           ? "Matched building footprint plus nearby building, vegetation, and terrain context temper the production model."
           : "Address-level building, vegetation, and terrain context temper the production model.",
       );
@@ -707,7 +835,9 @@ function buildDemoEstimate(formValues) {
           : "manual-screening",
     sizing_note:
       sizingSource === "roof-geometry"
-        ? "System size is derived from the saved roof geometry and panel efficiency."
+        ? `System size is derived from ${productionModel.roof_plane_count || 1} saved roof plane${(productionModel.roof_plane_count || 1) === 1 ? "" : "s"}, about ${Math.round(
+            productionModel.usable_roof_area_square_feet || effectiveRoofSelection?.usableAreaSquareFeet || 0,
+          ).toLocaleString()} sq ft usable after setbacks, and the current panel-efficiency setting.`
         : sizingSource === "roof-footprint"
           ? `Parcel roof estimate uses a matched building footprint with about ${Math.round(
               effectivePropertyContext?.roof_capacity_context?.usable_roof_area_square_feet || 0,
@@ -2260,9 +2390,144 @@ function buildDemoPropertyContext({ latitude, longitude, bounds, matchQuality })
     model_note:
       "Roof-capacity inference is conservative and uses the matched building footprint plus a baseline usable-roof allowance.",
   };
+  const parcelIntelligence = {
+    available: true,
+    source: "demo-geocoder-envelope-and-building-footprints",
+    parcel: {
+      parcel_id: null,
+      source: bounds ? "geocoder-match-envelope" : "synthetic-planning-envelope",
+      label: "Parcel candidate",
+      certified_boundary: false,
+      centroid: {
+        lat: roundedLatitude,
+        lng: roundedLongitude,
+      },
+      area_square_meters: Number((envelopeWidthMeters * envelopeHeightMeters).toFixed(1)),
+      area_square_feet: Number((envelopeWidthMeters * envelopeHeightMeters * 10.7639).toFixed(0)),
+      bounds: planningEnvelopeBounds,
+      geometry: {
+        type: "Polygon",
+        coordinates: [[
+          [planningEnvelopeBounds.west, planningEnvelopeBounds.north],
+          [planningEnvelopeBounds.east, planningEnvelopeBounds.north],
+          [planningEnvelopeBounds.east, planningEnvelopeBounds.south],
+          [planningEnvelopeBounds.west, planningEnvelopeBounds.south],
+          [planningEnvelopeBounds.west, planningEnvelopeBounds.north],
+        ]],
+      },
+    },
+    primary_structure: primaryBuilding
+      ? {
+          candidate_id: primaryBuilding.id,
+          building_id: primaryBuilding.id,
+          name: primaryBuilding.name,
+          kind: primaryBuilding.kind,
+          confidence: matchQuality === "high" ? "high" : "medium",
+          confidence_score: matchQuality === "high" ? 90 : 74,
+          reasons: [
+            "inside parcel candidate",
+            "largest mapped footprint",
+            "close to address anchor",
+            "primary-use building tag",
+          ],
+          penalties: [],
+          footprint_area_square_meters: primaryBuilding.footprint_area_square_meters,
+          footprint_area_square_feet: primaryBuilding.footprint_area_square_feet,
+          distance_m: primaryBuilding.distance_m,
+          centroid: primaryBuilding.centroid,
+          geometry: primaryBuilding.geometry,
+        }
+      : null,
+    structure_candidates: nearbyBuildings.slice(0, 4).map((building, index) => ({
+      candidate_id: building.id,
+      building_id: building.id,
+      name: building.name,
+      kind: building.kind,
+      confidence: index === 0 ? "high" : "medium",
+      confidence_score: Math.max(48, 90 - index * 16),
+      reasons: index === 0 ? ["inside parcel candidate", "largest mapped footprint"] : ["mapped nearby footprint"],
+      penalties: index === 0 ? [] : ["lower ranked than primary candidate"],
+      footprint_area_square_meters: building.footprint_area_square_meters,
+      footprint_area_square_feet: building.footprint_area_square_feet,
+      distance_m: building.distance_m,
+      centroid: building.centroid,
+      geometry: building.geometry,
+    })),
+    structure_count: nearbyBuildings.length,
+    primary_structure_confidence: matchQuality === "high" ? "high" : "medium",
+    primary_structure_confidence_score: matchQuality === "high" ? 90 : 74,
+    feature_coverage: {
+      solar: {
+        status: "ready",
+        summary: "Use the primary structure as the roof extraction candidate before drawn roof refinement.",
+      },
+      garden: {
+        status: "ready",
+        summary: "Use the parcel candidate and primary structure to place the siting core away from the street-side building.",
+      },
+      space_weather: {
+        status: "ready",
+        summary: "Use the parcel candidate to label the localized property center for live sunlight and space-weather context.",
+      },
+    },
+    summary: `Primary structure confidence is ${matchQuality === "high" ? 90 : 74}% from demo parcel intelligence.`,
+    model_note:
+      "This is parcel intelligence, not a certified cadastral boundary. Demo mode scores mapped building footprints inside the address match envelope.",
+  };
+  const treeCanopyContext = {
+    source: "demo",
+    canopy_count: canopyCount,
+    coverage_class: canopyCount >= 4 ? "dense" : canopyCount >= 2 ? "mixed" : "light",
+    nearby_canopy: nearbyCanopy,
+    nearest_canopy: nearbyCanopy[0],
+    directional_pressure: canopyDirectionalPressure,
+    strongest_direction: Object.entries(canopyDirectionalPressure).sort((left, right) => right[1] - left[1])[0]?.[0] || null,
+    strongest_pressure: Math.max(...Object.values(canopyDirectionalPressure)),
+    summary: `${canopyCount} mapped demo canopy features are available for garden shade scoring.`,
+    model_note:
+      "Demo canopy context behaves like the production tree-canopy context but does not come from live map data.",
+  };
+  const gardenSunContext = {
+    available: true,
+    source: "demo-property-context-derived-garden-sun",
+    shade_risk: obstructionRisk,
+    open_side: openSide,
+    terrain_bias:
+      dominantAspect === "north-facing"
+        ? "less solar-favored"
+        : dominantAspect === "south-facing"
+          ? "more solar-favored"
+          : "mostly neutral",
+    terrain_limit: terrainClass === "rolling" ? "moderate" : terrainClass === "steep" ? "high" : "low",
+    directional_shade_pressure: {
+      north: Number((directionalPressure.north + canopyDirectionalPressure.north * 1.15).toFixed(2)),
+      south: Number((directionalPressure.south + canopyDirectionalPressure.south * 1.15).toFixed(2)),
+      east: Number((directionalPressure.east + canopyDirectionalPressure.east * 1.15).toFixed(2)),
+      west: Number((directionalPressure.west + canopyDirectionalPressure.west * 1.15).toFixed(2)),
+    },
+    strongest_shade_direction: treeCanopyContext.strongest_direction,
+    strongest_shade_pressure: treeCanopyContext.strongest_pressure,
+    cloud_adjustment: {
+      status: "uses-property-climate-when-loaded",
+      source: "open-meteo-historical-shortwave-radiation",
+      summary:
+        "Garden zone sunlight is adjusted with monthly historical shortwave radiation after property climate loads.",
+    },
+    zone_model_inputs: [
+      "garden patch geometry",
+      "tree canopy pressure",
+      "building obstruction pressure",
+      "terrain bias",
+      "parcel siting core",
+      "historical monthly shortwave radiation",
+    ],
+    summary: `Garden sunlight context reads ${obstructionRisk} shade risk with cloud-adjusted climate hooks ready.`,
+    model_note:
+      "Demo garden sun context combines local obstruction cues with cloud-adjusted climate history in the frontend zone model.",
+  };
 
   return {
-    context_version: "property-context-v3",
+    context_version: "property-context-v4",
     latitude: roundedLatitude,
     longitude: roundedLongitude,
     match_quality: matchQuality || "high",
@@ -2273,6 +2538,7 @@ function buildDemoPropertyContext({ latitude, longitude, bounds, matchQuality })
       source: bounds ? "geocoder-match-envelope" : "synthetic-planning-envelope",
       label: bounds ? "Geocoder match envelope" : "Planning envelope",
     },
+    parcel_intelligence: parcelIntelligence,
     parcel_context: {
       source: "building-anchored-planning-envelope",
       label: "Garden planning envelope",
@@ -2320,6 +2586,7 @@ function buildDemoPropertyContext({ latitude, longitude, bounds, matchQuality })
         canopyPressureScore >= 0.55 ? "high" : canopyPressureScore >= 0.3 ? "moderate" : "low",
       summary: `${canopyCount} nearby tree or canopy features found in demo mode.`,
     },
+    tree_canopy_context: treeCanopyContext,
     terrain_context: {
       source: "demo",
       center_elevation_m: 158 + (seed % 12),
@@ -2343,10 +2610,11 @@ function buildDemoPropertyContext({ latitude, longitude, bounds, matchQuality })
             : "mostly neutral",
       summary: `Building, vegetation, and terrain cues read as ${obstructionRisk} obstruction risk.`,
     },
+    garden_sun_context: gardenSunContext,
     roof_capacity_context: roofCapacityContext,
-    summary: `${buildingCount} nearby building footprints and ${canopyCount} canopy features found. Local terrain reads as ${terrainClass} with a ${dominantAspect} bias. Planning envelope covers about ${Number((envelopeWidthMeters * envelopeHeightMeters * 10.7639).toFixed(0))} sq ft. ${roofCapacityContext.summary}`,
+    summary: `${buildingCount} nearby building footprints and ${canopyCount} canopy features found. Local terrain reads as ${terrainClass} with a ${dominantAspect} bias. Planning envelope covers about ${Number((envelopeWidthMeters * envelopeHeightMeters * 10.7639).toFixed(0))} sq ft. ${roofCapacityContext.summary} ${parcelIntelligence.summary}`,
     model_note:
-      "This context layer uses nearby buildings, mapped vegetation, terrain cues, and a building-anchored garden planning envelope derived from the address-match envelope. Fences and parcel-certified boundaries are not modeled yet.",
+      "This context layer uses nearby buildings, mapped vegetation, terrain cues, a building-anchored garden planning envelope, and shared parcel intelligence derived from the address-match envelope. Fences and parcel-certified boundaries are not modeled yet.",
   };
 }
 

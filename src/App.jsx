@@ -18,7 +18,13 @@ import {
 } from "./lib/api.js";
 import { trackBuddyPageView } from "./lib/analytics.js";
 import { analyzeGardenZones, shadeProfileOptions } from "./lib/gardenAnalysis.js";
-import { buildGardenZone, buildRoofModel } from "./lib/geometry.js";
+import {
+  appendRoofPlane,
+  buildGardenZone,
+  normalizeRoofSelection,
+  removeRoofPlane,
+  updateRoofPlaneSetback,
+} from "./lib/geometry.js";
 import { buildPlantingGuidance } from "./lib/plantGuidance.js";
 import {
   careCadenceOptions,
@@ -1764,10 +1770,10 @@ function GardenSiteContextPanel({ context, loading, error, zone }) {
             />
             <StatCard
               label="Mapped canopy"
-              value={String(context.canopy_context?.canopy_count || 0)}
+              value={String((context.tree_canopy_context || context.canopy_context)?.canopy_count || 0)}
               detail={
-                context.canopy_context?.nearest_canopy
-                  ? `${formatNumber(context.canopy_context.nearest_canopy.distance_m || 0, 0)} m to nearest canopy`
+                (context.tree_canopy_context || context.canopy_context)?.nearest_canopy
+                  ? `${formatNumber((context.tree_canopy_context || context.canopy_context).nearest_canopy.distance_m || 0, 0)} m to nearest canopy`
                   : "No nearby mapped canopy in the current radius."
               }
             />
@@ -1849,6 +1855,21 @@ function GardenSiteContextPanel({ context, loading, error, zone }) {
               }
             />
             <StatCard
+              label="Cloud-adjusted light"
+              value={
+                zone?.analysis?.contextAdjustment?.cloudAdjustment?.available
+                  ? `${formatNumber(
+                      (zone.analysis.contextAdjustment.cloudAdjustment.growingSeasonFactor || 1) * 100,
+                      0,
+                    )}%`
+                  : "Open sky"
+              }
+              detail={
+                zone?.analysis?.contextAdjustment?.cloudAdjustment?.summary ||
+                "Historical shortwave radiation has not loaded for this property yet."
+              }
+            />
+            <StatCard
               label="Selected zone siting"
               value={parcelPlacement?.label || "Pending zone"}
               detail={
@@ -1882,9 +1903,9 @@ function GardenSiteContextPanel({ context, loading, error, zone }) {
 
             <article className="guidance-card">
               <strong>Mapped canopy cues</strong>
-              {(context.canopy_context?.nearby_canopy || []).length ? (
+              {((context.tree_canopy_context || context.canopy_context)?.nearby_canopy || []).length ? (
                 <div className="status-list">
-                  {context.canopy_context.nearby_canopy.slice(0, 3).map((feature) => (
+                  {(context.tree_canopy_context || context.canopy_context).nearby_canopy.slice(0, 3).map((feature) => (
                     <div className="status-row" key={feature.id}>
                       <strong>{feature.name || "Nearby canopy"}</strong>
                       <p>
@@ -1928,9 +1949,9 @@ function GardenSiteContextPanel({ context, loading, error, zone }) {
                 <div className="status-row">
                   <strong>Zone model</strong>
                   <p>
-                    Zone sun hours now temper the open-sky estimate with nearby building pressure,
-                    mapped canopy cues, a light terrain bias, and an inset siting core instead of
-                    relying on latitude and lot position alone.
+                    Zone sun hours now start from historical cloud-adjusted sunlight, then temper
+                    that estimate with nearby building pressure, mapped tree canopy, terrain bias,
+                    and an inset siting core instead of relying on latitude and lot position alone.
                   </p>
                 </div>
                 <div className="status-row">
@@ -2394,6 +2415,7 @@ export default function App() {
   const [propertyRecordSaving, setPropertyRecordSaving] = useState(false);
   const [propertyError, setPropertyError] = useState("");
   const [roofSelection, setRoofSelection] = useState(null);
+  const [selectedRoofPlaneId, setSelectedRoofPlaneId] = useState(null);
   const [gardenZones, setGardenZones] = useState([]);
   const [selectedGardenZoneId, setSelectedGardenZoneId] = useState(null);
   const [drawingTarget, setDrawingTarget] = useState(null);
@@ -2443,6 +2465,9 @@ export default function App() {
   const propertyLocated = Boolean(propertyPreview);
   const roofCapacityContext = propertyContext?.roof_capacity_context || null;
   const hasRoofCapacityEstimate = Boolean(!roofSelection && roofCapacityContext?.available);
+  const roofPlanes = roofSelection?.planes || [];
+  const selectedRoofPlane =
+    roofPlanes.find((plane) => plane.id === selectedRoofPlaneId) || roofPlanes[0] || null;
   const previewRoofCapacityKw = getRoofCapacityEstimateKw(
     roofCapacityContext,
     form.panel_efficiency,
@@ -2476,8 +2501,8 @@ export default function App() {
     : null;
 
   const analyzedGardenZones = useMemo(
-    () => analyzeGardenZones(gardenZones, propertyPreview, propertyContext),
-    [gardenZones, propertyPreview, propertyContext],
+    () => analyzeGardenZones(gardenZones, propertyPreview, propertyContext, propertyClimate),
+    [gardenZones, propertyPreview, propertyContext, propertyClimate],
   );
 
   const totalGardenAreaSquareFeet = useMemo(
@@ -2799,7 +2824,7 @@ export default function App() {
       return;
     }
 
-    if (!isGardenPage && !isSolarPage) {
+    if (!isGardenPage && !isSolarPage && !isSpaceWeatherPage) {
       return;
     }
 
@@ -2878,6 +2903,7 @@ export default function App() {
   }, [
     isGardenPage,
     isSolarPage,
+    isSpaceWeatherPage,
     form.address,
     gardenZones,
     propertyContext,
@@ -3040,6 +3066,7 @@ export default function App() {
     setQuoteCreatingReportId("");
     setCopiedQuoteId("");
     setRoofSelection(null);
+    setSelectedRoofPlaneId(null);
     setGardenZones([]);
     setSelectedGardenZoneId(null);
     setDrawingTarget(null);
@@ -3083,13 +3110,14 @@ export default function App() {
   }
 
   function hydrateSavedPropertyRecord(record) {
-    const restoredRoofSelection = record?.roof_selection || null;
+    const restoredRoofSelection = normalizeRoofSelection(record?.roof_selection);
     const restoredGardenZones = normalizeGardenZones(record?.garden_zones);
     const restoredSolarReports = record?.saved_solar_reports || [];
     const restoredPropertyContext = record?.property_context || null;
     const restoredPropertyClimate = record?.property_climate || null;
 
     setRoofSelection(restoredRoofSelection);
+    setSelectedRoofPlaneId(restoredRoofSelection?.planes?.[0]?.id || null);
     setGardenZones(restoredGardenZones);
     setSavedSolarReports(restoredSolarReports);
     setPropertyContext(restoredPropertyContext);
@@ -3147,6 +3175,7 @@ export default function App() {
   }) {
     setPropertyRecordSaving(true);
     const normalizedGardenZones = normalizeGardenZones(nextGardenZones);
+    const normalizedRoofSelection = normalizeRoofSelection(nextRoofSelection);
 
     try {
       const savedRecord = await upsertPropertyRecord({
@@ -3155,13 +3184,30 @@ export default function App() {
         propertyPreview: preview,
         propertyContext: nextPropertyContext,
         propertyClimate: nextPropertyClimate,
-        roofSelection: nextRoofSelection,
+        roofSelection: normalizedRoofSelection,
         gardenZones: normalizedGardenZones,
       });
       setPropertyRecordGuid(savedRecord.guid);
       setPropertyContext(savedRecord.property_context || nextPropertyContext || null);
       setPropertyClimate(savedRecord.property_climate || nextPropertyClimate || null);
       setSavedSolarReports(savedRecord.saved_solar_reports || []);
+      if (savedRecord.roof_selection || normalizedRoofSelection) {
+        const restoredRoofSelection = normalizeRoofSelection(
+          savedRecord.roof_selection || normalizedRoofSelection,
+        );
+        setRoofSelection(restoredRoofSelection);
+        setSelectedRoofPlaneId((current) => {
+          if (!restoredRoofSelection?.planes?.length) {
+            return null;
+          }
+
+          if (current && restoredRoofSelection.planes.some((plane) => plane.id === current)) {
+            return current;
+          }
+
+          return restoredRoofSelection.planes[0].id;
+        });
+      }
       if (savedRecord.garden_zones) {
         setGardenZones(normalizeGardenZones(savedRecord.garden_zones));
       }
@@ -3251,7 +3297,9 @@ export default function App() {
         }));
       }
       const existingRecord = await findPropertyRecordByAddress(resolvedAddress);
-      const restoredRoofSelection = existingRecord?.roof_selection ?? roofSelection;
+      const restoredRoofSelection = normalizeRoofSelection(
+        existingRecord?.roof_selection ?? roofSelection,
+      );
       const restoredGardenZones = normalizeGardenZones(existingRecord?.garden_zones ?? gardenZones);
       const restoredPropertyContext = existingRecord?.property_context ?? null;
       const savedRecord = await persistPropertyRecord({
@@ -3296,7 +3344,7 @@ export default function App() {
       }));
       resetPropertyState();
       const existingRecord = await findPropertyRecordByAddress(resolvedAddress);
-      const restoredRoofSelection = existingRecord?.roof_selection ?? null;
+      const restoredRoofSelection = normalizeRoofSelection(existingRecord?.roof_selection);
       const restoredGardenZones = normalizeGardenZones(existingRecord?.garden_zones ?? []);
       const restoredPropertyContext = existingRecord?.property_context ?? null;
       const savedRecord = await persistPropertyRecord({
@@ -3341,8 +3389,9 @@ export default function App() {
     }
 
     if (drawingTarget === "roof") {
-      const nextRoofSelection = buildRoofModel(drawingPoints);
+      const nextRoofSelection = appendRoofPlane(drawingPoints, roofSelection);
       setRoofSelection(nextRoofSelection);
+      setSelectedRoofPlaneId(nextRoofSelection?.planes?.at(-1)?.id || null);
 
       if (isSolarPage && propertyPreview) {
         try {
@@ -3404,6 +3453,7 @@ export default function App() {
     }
 
     setRoofSelection(null);
+    setSelectedRoofPlaneId(null);
     setResult(null);
     if (drawingTarget === "roof") {
       cancelDrawing();
@@ -3430,6 +3480,57 @@ export default function App() {
         setPropertyError(
           submissionError.message ||
             "Zone removed locally, but saving the updated property record failed.",
+        );
+      }
+    }
+  }
+
+  async function removeSelectedRoofPlane(planeId) {
+    const nextRoofSelection = removeRoofPlane(roofSelection, planeId);
+    setRoofSelection(nextRoofSelection);
+    setSelectedRoofPlaneId(nextRoofSelection?.planes?.[0]?.id || null);
+    setResult(null);
+
+    if (propertyPreview) {
+      try {
+        await persistPropertyRecord({
+          address: propertyPreview.address || form.address,
+          preview: propertyPreview,
+          nextRoofSelection,
+        });
+      } catch (submissionError) {
+        setPropertyError(
+          submissionError.message ||
+            "Roof plane removed locally, but saving the updated roof layout failed.",
+        );
+      }
+    }
+  }
+
+  async function updateSelectedRoofPlaneSetback(nextSetbackFeet) {
+    if (!selectedRoofPlane?.id) {
+      return;
+    }
+
+    const nextRoofSelection = updateRoofPlaneSetback(
+      roofSelection,
+      selectedRoofPlane.id,
+      nextSetbackFeet,
+    );
+    setRoofSelection(nextRoofSelection);
+    setResult(null);
+
+    if (propertyPreview) {
+      try {
+        await persistPropertyRecord({
+          address: propertyPreview.address || form.address,
+          preview: propertyPreview,
+          nextRoofSelection,
+        });
+      } catch (submissionError) {
+        setPropertyError(
+          submissionError.message ||
+            "Roof setback changed locally, but saving the updated roof layout failed.",
         );
       }
     }
@@ -3739,7 +3840,7 @@ export default function App() {
                 <div className="field-row">
                   <label>
                     {roofSelection
-                      ? "Roof-backed system size"
+                      ? "Roof layout-backed system size"
                       : hasRoofCapacityEstimate
                         ? "Parcel roof estimate"
                         : "Address-only system size (kW)"}
@@ -3751,7 +3852,7 @@ export default function App() {
                       required
                       value={
                         roofSelection
-                          ? `${formatNumber(roofSelection.recommendedKw, 1)} kW from drawn roof`
+                          ? `${formatNumber(roofSelection.recommendedKw, 1)} kW from roof layout`
                           : hasRoofCapacityEstimate
                             ? `${formatNumber(previewRoofCapacityKw || 0, 1)} kW from matched footprint`
                           : form.system_size
@@ -3764,7 +3865,7 @@ export default function App() {
                     />
                     <span className="field-hint">
                       {roofSelection
-                        ? "Drawn roof geometry controls the system size."
+                        ? "Drawn roof planes, usable area, and setbacks control the system size."
                         : hasRoofCapacityEstimate
                           ? "Matched building footprint and current panel efficiency control the quick estimate."
                         : "Used for the quick estimate until the usable roof area is drawn."}
@@ -3902,6 +4003,28 @@ export default function App() {
             </div>
           )}
 
+          {propertyPreview ? (
+            <div className={`status-card ${propertyContextLoading && !propertyContext ? "status-card-muted" : ""}`}>
+              <span className="status-label">Parcel intelligence</span>
+              <strong>
+                {propertyContextLoading && !propertyContext
+                  ? "Resolving parcel and structure context"
+                  : propertyContext?.parcel_intelligence?.primary_structure
+                    ? `Primary structure confidence ${propertyContext.parcel_intelligence.primary_structure.confidence_score}%`
+                    : propertyContextError
+                      ? "Parcel intelligence unavailable"
+                      : "Waiting for parcel context"}
+              </strong>
+              <p>
+                {propertyContext?.parcel_intelligence
+                  ? `${propertyContext.parcel_intelligence.summary} Solar roof selection, Garden siting, and Space Weather localization now share this same property identity layer.`
+                  : propertyContextError
+                    ? propertyContextError
+                    : "The app will score mapped structures against the address match so every feature works from the same parcel candidate instead of a bare coordinate point."}
+              </p>
+            </div>
+          ) : null}
+
           {isGardenPage ? (
             <SavedGardenPlans
               records={savedGardenPlans}
@@ -3914,14 +4037,101 @@ export default function App() {
 
           {isSolarPage && roofSelection ? (
             <div className="status-card">
-              <span className="status-label">Roof geometry</span>
-              <strong>{roofSelection.areaSquareFeet} sq ft drawn on the live map</strong>
+              <span className="status-label">Roof layout</span>
+              <strong>
+                {roofSelection.planeCount || roofPlanes.length} roof
+                {roofSelection.planeCount === 1 || roofPlanes.length === 1 ? " plane" : " planes"}{" "}
+                · {formatNumber(roofSelection.usableAreaSquareFeet || 0, 0)} sq ft usable
+              </strong>
               <p>
-                That suggests about {roofSelection.recommendedKw} kW of first-pass usable capacity
-                for the selected roof plane at baseline panel efficiency. The live estimate now
-                rechecks system size from this roof and your selected panel efficiency before it
-                models production.
+                {formatNumber(roofSelection.areaSquareFeet || 0, 0)} sq ft gross is currently
+                trimmed to about {formatNumber(roofSelection.usableAreaSquareFeet || 0, 0)} sq ft
+                after setbacks, which suggests about {roofSelection.recommendedKw} kW of first-pass
+                usable capacity before the live estimate rechecks the number with your panel
+                efficiency.
               </p>
+            </div>
+          ) : null}
+
+          {isSolarPage && roofSelection ? (
+            <div className="status-card">
+              <span className="status-label">Roof plane editor</span>
+              <strong>
+                {selectedRoofPlane?.name || "Select a roof plane"}{" "}
+                {selectedRoofPlane?.facingLabel ? `· ${selectedRoofPlane.facingLabel} facing` : ""}
+              </strong>
+              <p>
+                Split the roof into separate planes, then tune setbacks per plane so capacity and
+                production stop behaving like one flat roof bucket.
+              </p>
+
+              <div className="roof-plane-list">
+                {roofPlanes.map((plane) => (
+                  <button
+                    key={plane.id}
+                    type="button"
+                    className={`roof-plane-chip ${plane.id === selectedRoofPlane?.id ? "roof-plane-chip-active" : ""}`}
+                    onClick={() => setSelectedRoofPlaneId(plane.id)}
+                  >
+                    <strong>{plane.name}</strong>
+                    <span>
+                      {formatNumber(plane.usableAreaSquareFeet || 0, 0)} sq ft usable · {plane.facingLabel}
+                    </span>
+                  </button>
+                ))}
+              </div>
+
+              {selectedRoofPlane ? (
+                <div className="roof-plane-editor">
+                  <div className="field-row">
+                    <label>
+                      Setback buffer (ft)
+                      <input
+                        type="number"
+                        min="0"
+                        max="12"
+                        step="0.5"
+                        value={selectedRoofPlane.setbackFeet ?? 0}
+                        onChange={(event) => updateSelectedRoofPlaneSetback(event.target.value)}
+                      />
+                      <span className="field-hint">
+                        Applies an inward keep-out buffer around this plane before sizing.
+                      </span>
+                    </label>
+
+                    <label>
+                      Facing
+                      <input
+                        type="text"
+                        readOnly
+                        value={
+                          selectedRoofPlane.assumedAzimuth != null
+                            ? `${selectedRoofPlane.facingLabel} (${formatNumber(selectedRoofPlane.assumedAzimuth, 0)}deg)`
+                            : "Pending"
+                        }
+                      />
+                    </label>
+                  </div>
+
+                  <div className="stats-grid roof-plane-stats-grid">
+                    <StatCard
+                      label="Gross area"
+                      value={`${formatNumber(selectedRoofPlane.areaSquareFeet || 0, 0)} sq ft`}
+                      detail="Area drawn on the live map."
+                    />
+                    <StatCard
+                      label="Usable area"
+                      value={`${formatNumber(selectedRoofPlane.usableAreaSquareFeet || 0, 0)} sq ft`}
+                      detail={`${formatNumber(selectedRoofPlane.setbackAreaSquareFeet || 0, 0)} sq ft held back by setbacks`}
+                    />
+                    <StatCard
+                      label="Plane capacity"
+                      value={`${formatNumber(selectedRoofPlane.recommendedKw || 0, 1)} kW`}
+                      detail="First-pass share before the full estimate recalculates output."
+                    />
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : null}
 
@@ -3991,6 +4201,7 @@ export default function App() {
             mode={activePage}
             isLocating={propertyLoading || browserLocationLoading || propertyRecordSaving}
             roofSelection={roofSelection}
+            selectedRoofPlaneId={selectedRoofPlaneId}
             propertyContext={propertyContext}
             gardenZones={analyzedGardenZones}
             selectedGardenZoneId={selectedGardenZoneId}
@@ -4003,6 +4214,8 @@ export default function App() {
             onFinishDrawing={finishDrawing}
             onCancelDrawing={cancelDrawing}
             onClearRoof={clearRoof}
+            onSelectRoofPlane={setSelectedRoofPlaneId}
+            onRemoveSelectedRoofPlane={removeSelectedRoofPlane}
             onSelectGardenZone={setSelectedGardenZoneId}
             onRemoveSelectedGardenZone={removeSelectedGardenZone}
             onClearGardenZones={clearGardenZones}
@@ -4106,7 +4319,9 @@ export default function App() {
                         result.sizing_source === "roof-footprint"
                           ? `${formatNumber(result.system_size_kw, 1)} kW from matched building footprint`
                           : result.roof_area_square_feet
-                          ? `${formatNumber(result.system_size_kw, 1)} kW used in estimate`
+                          ? result.production_model?.roof_plane_count
+                            ? `${formatNumber(result.production_model.usable_roof_area_square_feet || 0, 0)} sq ft usable across ${result.production_model.roof_plane_count} planes`
+                            : `${formatNumber(result.system_size_kw, 1)} kW used in estimate`
                           : roofSelection
                             ? `${formatNumber(roofSelection.recommendedKw, 1)} kW suggested`
                             : result.next_input_needed || "Draw a roof polygon on the live map."
@@ -4451,6 +4666,21 @@ export default function App() {
                       detail={
                         selectedGardenZone?.analysis?.mappedCanopyRead?.summary ||
                         "Mapped canopy detail appears after zone analysis runs."
+                      }
+                    />
+                    <StatCard
+                      label="Cloud adjustment"
+                      value={
+                        selectedGardenZone?.analysis?.contextAdjustment?.cloudAdjustment?.available
+                          ? `${formatNumber(
+                              (selectedGardenZone.analysis.contextAdjustment.cloudAdjustment.growingSeasonFactor || 1) * 100,
+                              0,
+                            )}%`
+                          : "Open sky"
+                      }
+                      detail={
+                        selectedGardenZone?.analysis?.contextAdjustment?.cloudAdjustment?.summary ||
+                        "Property climate sunlight has not loaded yet."
                       }
                     />
                     <StatCard
