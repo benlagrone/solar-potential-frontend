@@ -45,3 +45,8 @@ Google Analytics is currently loaded from the hardcoded GA4 snippet in
 ## Container Deploy
 
 This frontend now includes a production `Dockerfile` and nginx runtime config support. See [RUNBOOK.md](/Users/benjaminlagrone/Documents/projects/solar-potential/RUNBOOK.md) for the Contabo deployment path and domain-pointing steps.
+
+## Roadmap Status
+
+For the versioned shipped-status mirror that travels with this frontend repo, see
+[docs/roadmap-status.md](/Users/benjaminlagrone/Documents/projects/solar-potential/solar-buddy-frontend/docs/roadmap-status.md).
