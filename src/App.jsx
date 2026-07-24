@@ -27,6 +27,13 @@ import {
 } from "./lib/geometry.js";
 import { buildPlantingGuidance } from "./lib/plantGuidance.js";
 import {
+  gardenIdentificationTraitFields,
+  getCatalogPlant,
+  getPhotoHelperPlantOptions,
+  rankPlantsByObservedTraits,
+  rankGardenZonesForPlant,
+} from "./lib/gardenPlantPlacement.js";
+import {
   careCadenceOptions,
   getCareCadenceOption,
   getZonePurposeOption,
@@ -2403,6 +2410,438 @@ function GardenPlantingGuidance({ zone, climate, catalog, catalogLoading, catalo
   );
 }
 
+const emptyGardenIdentificationTraits = Object.fromEntries(
+  gardenIdentificationTraitFields.map((field) => [field.id, ""]),
+);
+
+function getSelectedGardenIdentificationTraits(traits) {
+  return Object.fromEntries(
+    Object.entries(traits).filter(([, value]) => Boolean(value)),
+  );
+}
+
+function GardenPlantPhotoHelper({
+  zones,
+  catalog,
+  catalogLoading,
+  catalogError,
+  observations,
+  saving,
+  onSave,
+  onRemove,
+}) {
+  const [photoFiles, setPhotoFiles] = useState([]);
+  const [candidateId, setCandidateId] = useState("");
+  const [identificationConfidence, setIdentificationConfidence] = useState("likely");
+  const [placementZoneId, setPlacementZoneId] = useState("");
+  const [notes, setNotes] = useState("");
+  const [saveError, setSaveError] = useState("");
+  const [observedTraits, setObservedTraits] = useState(() => ({
+    ...emptyGardenIdentificationTraits,
+  }));
+  const plantOptions = useMemo(() => getPhotoHelperPlantOptions(catalog), [catalog]);
+  const selectedObservedTraits = useMemo(
+    () => getSelectedGardenIdentificationTraits(observedTraits),
+    [observedTraits],
+  );
+  const plantMatches = useMemo(
+    () => rankPlantsByObservedTraits(catalog, selectedObservedTraits),
+    [catalog, selectedObservedTraits],
+  );
+  const candidate = useMemo(
+    () => getCatalogPlant(catalog, candidateId),
+    [catalog, candidateId],
+  );
+  const candidateTraitMatch =
+    plantMatches.find((match) => match.crop.id === candidateId) || null;
+  const recommendations = useMemo(
+    () => rankGardenZonesForPlant(candidate, zones),
+    [candidate, zones],
+  );
+  const recommendedZoneId = recommendations[0]?.zoneId || "";
+  const effectiveZoneId =
+    placementZoneId && zones.some((zone) => zone.id === placementZoneId)
+      ? placementZoneId
+      : recommendedZoneId;
+  const effectiveZone = zones.find((zone) => zone.id === effectiveZoneId) || null;
+  const photoPreviews = useMemo(
+    () =>
+      photoFiles.map((file) => ({
+        file,
+        url: URL.createObjectURL(file),
+      })),
+    [photoFiles],
+  );
+
+  useEffect(
+    () => () => {
+      photoPreviews.forEach((preview) => URL.revokeObjectURL(preview.url));
+    },
+    [photoPreviews],
+  );
+
+  async function handleSaveObservation() {
+    if (!candidate || !effectiveZone) {
+      setSaveError("Confirm a plant and draw or choose a yard zone before saving.");
+      return;
+    }
+
+    setSaveError("");
+    try {
+      await onSave({
+        id: `garden-observation-${Date.now()}`,
+        cropId: candidate.id,
+        cropName: candidate.name,
+        identificationConfidence,
+        status: identificationConfidence === "confirmed" ? "confirmed" : "tentative",
+        zoneId: effectiveZone.id,
+        zoneName: effectiveZone.name,
+        notes: notes.trim() || null,
+        photoCount: photoFiles.length,
+        observedTraits: selectedObservedTraits,
+        identificationScore: candidateTraitMatch?.score ?? null,
+        observedAt: new Date().toISOString(),
+      });
+      setPhotoFiles([]);
+      setCandidateId("");
+      setIdentificationConfidence("likely");
+      setPlacementZoneId("");
+      setNotes("");
+      setObservedTraits({ ...emptyGardenIdentificationTraits });
+    } catch (error) {
+      setSaveError(error?.message || "Unable to save this plant observation.");
+    }
+  }
+
+  return (
+    <section className="garden-photo-helper">
+      <div className="garden-guidance-header">
+        <div>
+          <p className="eyebrow">Plant photo helper</p>
+          <h3>Turn an uncertain plant ID into a yard-zone decision</h3>
+        </div>
+        <span className="soft-badge soft-badge-neutral">Photos stay in this browser</span>
+      </div>
+
+      <p className="garden-photo-helper-copy">
+        Add one or more clear photos, then confirm the closest catalog candidate. Garden Buddy
+        ranks the drawn yard zones from its existing light, siting, and area model. This first
+        version does not send photos to an identification service or pretend that a magenta grow
+        light is reliable color evidence.
+      </p>
+
+      <div className="garden-photo-helper-grid">
+        <div className="garden-photo-upload">
+          <label className="garden-photo-upload-label">
+            <span>Add daylight plant photos</span>
+            <input
+              type="file"
+              accept="image/jpeg,image/png,image/webp"
+              multiple
+              onChange={(event) => {
+                setPhotoFiles(Array.from(event.target.files || []).slice(0, 4));
+              }}
+            />
+          </label>
+          <small>
+            Best evidence: one whole-plant photo, one leaf close-up, and one flower or seed-label
+            photo. Avoid colored grow lights when possible.
+          </small>
+
+          {photoPreviews.length ? (
+            <div className="garden-photo-preview-grid">
+              {photoPreviews.map((preview) => (
+                <figure key={`${preview.file.name}-${preview.file.lastModified}`}>
+                  <img src={preview.url} alt={`Plant observation ${preview.file.name}`} />
+                  <figcaption>{preview.file.name}</figcaption>
+                </figure>
+              ))}
+            </div>
+          ) : null}
+        </div>
+
+        <label className="garden-shade-field">
+          <span>Confirmed or tentative plant</span>
+          <select
+            data-testid="garden-plant-candidate"
+            value={candidateId}
+            onChange={(event) => {
+              setCandidateId(event.target.value);
+              setPlacementZoneId("");
+              setSaveError("");
+            }}
+            disabled={catalogLoading || !plantOptions.length}
+          >
+            <option value="">Choose the closest candidate</option>
+            {plantOptions.map((crop) => (
+              <option key={crop.id} value={crop.id}>
+                {crop.name}
+              </option>
+            ))}
+          </select>
+          <small>
+            {catalogLoading
+              ? "Loading the persisted plant catalog."
+              : catalogError || "Keep the selection tentative until leaf shape and growth habit agree."}
+          </small>
+        </label>
+      </div>
+
+      <section className="garden-trait-review" aria-labelledby="garden-trait-review-heading">
+        <div>
+          <p className="eyebrow">Visible trait shortlist</p>
+          <h4 id="garden-trait-review-heading">Describe what the photos actually show</h4>
+          <p>
+            Leave anything uncertain blank. Garden Buddy only ranks catalog plants with matching
+            structured traits and shows the evidence behind each result.
+          </p>
+        </div>
+
+        <div className="garden-trait-grid">
+          {gardenIdentificationTraitFields.map((field) => (
+            <label className="garden-shade-field" key={field.id}>
+              <span>{field.label}</span>
+              <select
+                data-testid={`garden-plant-trait-${field.id}`}
+                value={observedTraits[field.id]}
+                onChange={(event) => {
+                  setObservedTraits((current) => ({
+                    ...current,
+                    [field.id]: event.target.value,
+                  }));
+                  setSaveError("");
+                }}
+              >
+                <option value="">Not sure</option>
+                {field.options.map((option) => (
+                  <option key={option.value} value={option.value}>
+                    {option.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+
+        {Object.keys(selectedObservedTraits).length ? (
+          plantMatches.length ? (
+            <div className="garden-plant-match-grid" aria-live="polite">
+              {plantMatches.slice(0, 3).map((match) => (
+                <article className="status-row" key={match.crop.id}>
+                  <span className="status-label">{match.matchLabel}</span>
+                  <strong>{match.crop.name}</strong>
+                  <p>
+                    Matched {match.matchedTraits.length} of{" "}
+                    {match.selectedCount} selected traits
+                    {match.conflictingTraits.length
+                      ? `; ${match.conflictingTraits.length} conflicts`
+                      : ""}.
+                  </p>
+                  <ul className="garden-trait-match-list">
+                    {match.matchedTraits.map((trait) => (
+                      <li key={trait.id}>{trait.label}</li>
+                    ))}
+                  </ul>
+                  <button
+                    className="secondary-button"
+                    data-testid={`garden-plant-match-${match.crop.id}`}
+                    type="button"
+                    onClick={() => {
+                      setCandidateId(match.crop.id);
+                      setPlacementZoneId("");
+                      setSaveError("");
+                    }}
+                  >
+                    Review {match.crop.name}
+                  </button>
+                </article>
+              ))}
+            </div>
+          ) : (
+            <p className="garden-trait-empty">
+              No catalog profile matches those traits yet. Keep the plant unconfirmed and add
+              daylight true-leaf or flower evidence.
+            </p>
+          )
+        ) : (
+          <p className="garden-trait-empty">
+            Choose two or more visible traits for a useful shortlist. One clue alone should not
+            drive an identification.
+          </p>
+        )}
+      </section>
+
+      {candidate ? (
+        <>
+          <div className="garden-photo-evidence">
+            <article className="guidance-card status-card-muted">
+              <span className="status-label">Identification check</span>
+              <strong>{candidate.name}</strong>
+              {candidate.identification?.photoCues?.length ? (
+                <ul className="guidance-list">
+                  {candidate.identification.photoCues.map((cue) => (
+                    <li key={cue}>{cue}</li>
+                  ))}
+                </ul>
+              ) : (
+                <p>Use the seed label or a daylight close-up to confirm this crop before planting.</p>
+              )}
+              {candidate.identification?.lookAlikes?.length ? (
+                <p className="garden-guidance-subcopy">
+                  Look-alikes: {candidate.identification.lookAlikes.join(", ")}.
+                </p>
+              ) : null}
+            </article>
+
+            <article className="guidance-card garden-guidance-card-feature">
+              <span className="status-label">Best yard placement</span>
+              {recommendations.length ? (
+                <>
+                  <strong>
+                    {recommendations[0].zoneName} · {recommendations[0].matchLabel}
+                  </strong>
+                  <p>{recommendations[0].reason}</p>
+                  {recommendations[0].instructions.length ? (
+                    <ul className="guidance-list">
+                      {recommendations[0].instructions.map((instruction) => (
+                        <li key={instruction}>{instruction}</li>
+                      ))}
+                    </ul>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <strong>Draw at least one garden zone</strong>
+                  <p>
+                    Garden Buddy needs an actual yard polygon before it can name the best placement.
+                  </p>
+                </>
+              )}
+            </article>
+          </div>
+
+          <div className="garden-observation-form">
+            <label className="garden-shade-field">
+              <span>Identification confidence</span>
+              <select
+                data-testid="garden-plant-confidence"
+                value={identificationConfidence}
+                onChange={(event) => setIdentificationConfidence(event.target.value)}
+              >
+                <option value="confirmed">Confirmed from label or clear traits</option>
+                <option value="likely">Likely match</option>
+                <option value="uncertain">Uncertain candidate</option>
+              </select>
+            </label>
+
+            <label className="garden-shade-field">
+              <span>Placement zone</span>
+              <select
+                data-testid="garden-plant-zone"
+                value={effectiveZoneId}
+                onChange={(event) => setPlacementZoneId(event.target.value)}
+                disabled={!zones.length}
+              >
+                {!zones.length ? <option value="">Draw a zone first</option> : null}
+                {zones.map((zone) => (
+                  <option key={zone.id} value={zone.id}>
+                    {zone.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            <label className="garden-shade-field garden-observation-notes">
+              <span>Observation notes</span>
+              <textarea
+                data-testid="garden-plant-notes"
+                value={notes}
+                onChange={(event) => setNotes(event.target.value)}
+                placeholder="Leaf shape, flower color, seed label, transplant condition..."
+                rows={3}
+              />
+            </label>
+
+            <div className="garden-observation-save">
+              <button
+                data-testid="garden-plant-save"
+                className="primary-button"
+                type="button"
+                disabled={!candidate || !effectiveZone || saving}
+                onClick={handleSaveObservation}
+              >
+                {saving ? "Saving plant..." : "Save plant to this property"}
+              </button>
+              <p>
+                Saves the confirmed metadata and zone assignment. Photo files remain local and are
+                not stored with the property.
+              </p>
+              {saveError ? <p className="form-error">{saveError}</p> : null}
+            </div>
+          </div>
+        </>
+      ) : null}
+
+      {recommendations.length > 1 ? (
+        <div className="garden-zone-ranking">
+          {recommendations.slice(0, 3).map((recommendation, index) => (
+            <article className="status-row" key={recommendation.zoneId}>
+              <span className="status-label">#{index + 1} zone match</span>
+              <strong>
+                {recommendation.zoneName} · {recommendation.matchLabel}
+              </strong>
+              <p>{recommendation.reason}</p>
+            </article>
+          ))}
+        </div>
+      ) : null}
+
+      <div className="garden-observation-inventory">
+        <div>
+          <p className="eyebrow">Saved plant inventory</p>
+          <strong>
+            {observations.length
+              ? `${observations.length} plant observation${observations.length === 1 ? "" : "s"}`
+              : "No saved plants yet"}
+          </strong>
+        </div>
+        {observations.length ? (
+          <div className="garden-zone-ranking">
+            {observations.map((observation) => (
+              <article className="status-row" key={observation.id}>
+                <span className="status-label">
+                  {observation.status === "confirmed" ? "Confirmed" : "Tentative"} ·{" "}
+                  {observation.zoneName || "Unplaced"}
+                </span>
+                <strong>{observation.cropName}</strong>
+                <p>
+                  Confidence {observation.identificationConfidence}.
+                  {Object.keys(observation.observedTraits || {}).length
+                    ? ` ${Object.keys(observation.observedTraits).length} observed traits saved.`
+                    : ""}
+                  {observation.notes ? ` ${observation.notes}` : ""}
+                </p>
+                <button
+                  className="secondary-button"
+                  type="button"
+                  disabled={saving}
+                  onClick={() => onRemove(observation.id)}
+                >
+                  Remove observation
+                </button>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <p className="garden-photo-helper-copy">
+            Confirm a candidate and zone above to make this property’s planting decision reusable.
+          </p>
+        )}
+      </div>
+    </section>
+  );
+}
+
 export default function App() {
   const [activePage, setActivePage] = useState(() =>
     typeof window === "undefined" ? "solar" : getPageIdFromHash(window.location.hash),
@@ -2417,6 +2856,7 @@ export default function App() {
   const [roofSelection, setRoofSelection] = useState(null);
   const [selectedRoofPlaneId, setSelectedRoofPlaneId] = useState(null);
   const [gardenZones, setGardenZones] = useState([]);
+  const [gardenPlantObservations, setGardenPlantObservations] = useState([]);
   const [selectedGardenZoneId, setSelectedGardenZoneId] = useState(null);
   const [drawingTarget, setDrawingTarget] = useState(null);
   const [drawingPoints, setDrawingPoints] = useState([]);
@@ -3068,6 +3508,7 @@ export default function App() {
     setRoofSelection(null);
     setSelectedRoofPlaneId(null);
     setGardenZones([]);
+    setGardenPlantObservations([]);
     setSelectedGardenZoneId(null);
     setDrawingTarget(null);
     setDrawingPoints([]);
@@ -3112,6 +3553,7 @@ export default function App() {
   function hydrateSavedPropertyRecord(record) {
     const restoredRoofSelection = normalizeRoofSelection(record?.roof_selection);
     const restoredGardenZones = normalizeGardenZones(record?.garden_zones);
+    const restoredGardenPlantObservations = record?.garden_plant_observations || [];
     const restoredSolarReports = record?.saved_solar_reports || [];
     const restoredPropertyContext = record?.property_context || null;
     const restoredPropertyClimate = record?.property_climate || null;
@@ -3119,6 +3561,7 @@ export default function App() {
     setRoofSelection(restoredRoofSelection);
     setSelectedRoofPlaneId(restoredRoofSelection?.planes?.[0]?.id || null);
     setGardenZones(restoredGardenZones);
+    setGardenPlantObservations(restoredGardenPlantObservations);
     setSavedSolarReports(restoredSolarReports);
     setPropertyContext(restoredPropertyContext);
     setPropertyClimate(restoredPropertyClimate);
@@ -3170,6 +3613,7 @@ export default function App() {
     preview = propertyPreview,
     nextRoofSelection = roofSelection,
     nextGardenZones = gardenZones,
+    nextGardenPlantObservations = gardenPlantObservations,
     nextPropertyContext = propertyContext,
     nextPropertyClimate = propertyClimate,
   }) {
@@ -3186,6 +3630,7 @@ export default function App() {
         propertyClimate: nextPropertyClimate,
         roofSelection: normalizedRoofSelection,
         gardenZones: normalizedGardenZones,
+        gardenPlantObservations: nextGardenPlantObservations,
       });
       setPropertyRecordGuid(savedRecord.guid);
       setPropertyContext(savedRecord.property_context || nextPropertyContext || null);
@@ -3211,6 +3656,9 @@ export default function App() {
       if (savedRecord.garden_zones) {
         setGardenZones(normalizeGardenZones(savedRecord.garden_zones));
       }
+      if (savedRecord.garden_plant_observations) {
+        setGardenPlantObservations(savedRecord.garden_plant_observations);
+      }
       if (isGardenPage || (savedRecord.garden_zones || []).length) {
         void loadSavedGardenPlans({ background: true });
       }
@@ -3218,6 +3666,30 @@ export default function App() {
     } finally {
       setPropertyRecordSaving(false);
     }
+  }
+
+  async function handleSaveGardenPlantObservation(observation) {
+    const nextObservations = [...gardenPlantObservations, observation];
+    const savedRecord = await persistPropertyRecord({
+      address: form.address,
+      nextGardenPlantObservations: nextObservations,
+    });
+    setGardenPlantObservations(
+      savedRecord.garden_plant_observations || nextObservations,
+    );
+  }
+
+  async function handleRemoveGardenPlantObservation(observationId) {
+    const nextObservations = gardenPlantObservations.filter(
+      (observation) => observation.id !== observationId,
+    );
+    const savedRecord = await persistPropertyRecord({
+      address: form.address,
+      nextGardenPlantObservations: nextObservations,
+    });
+    setGardenPlantObservations(
+      savedRecord.garden_plant_observations || nextObservations,
+    );
   }
 
   function handleOpenSavedGardenPlan(record) {
@@ -3301,6 +3773,8 @@ export default function App() {
         existingRecord?.roof_selection ?? roofSelection,
       );
       const restoredGardenZones = normalizeGardenZones(existingRecord?.garden_zones ?? gardenZones);
+      const restoredGardenPlantObservations =
+        existingRecord?.garden_plant_observations ?? gardenPlantObservations;
       const restoredPropertyContext = existingRecord?.property_context ?? null;
       const savedRecord = await persistPropertyRecord({
         guid: existingRecord?.guid ?? propertyRecordGuid,
@@ -3308,6 +3782,7 @@ export default function App() {
         preview: nextPreview,
         nextRoofSelection: restoredRoofSelection,
         nextGardenZones: restoredGardenZones,
+        nextGardenPlantObservations: restoredGardenPlantObservations,
         nextPropertyContext: restoredPropertyContext,
       });
       hydrateSavedPropertyRecord(savedRecord);
@@ -3346,6 +3821,8 @@ export default function App() {
       const existingRecord = await findPropertyRecordByAddress(resolvedAddress);
       const restoredRoofSelection = normalizeRoofSelection(existingRecord?.roof_selection);
       const restoredGardenZones = normalizeGardenZones(existingRecord?.garden_zones ?? []);
+      const restoredGardenPlantObservations =
+        existingRecord?.garden_plant_observations ?? [];
       const restoredPropertyContext = existingRecord?.property_context ?? null;
       const savedRecord = await persistPropertyRecord({
         guid: existingRecord?.guid ?? null,
@@ -3353,6 +3830,7 @@ export default function App() {
         preview: nextPreview,
         nextRoofSelection: restoredRoofSelection,
         nextGardenZones: restoredGardenZones,
+        nextGardenPlantObservations: restoredGardenPlantObservations,
         nextPropertyContext: restoredPropertyContext,
       });
       hydrateSavedPropertyRecord(savedRecord);
@@ -4609,6 +5087,17 @@ export default function App() {
                   <GardenPlanningControls
                     zone={selectedGardenZone}
                     onChange={handleUpdateGardenZonePlanningContext}
+                  />
+
+                  <GardenPlantPhotoHelper
+                    zones={analyzedGardenZones}
+                    catalog={gardenCropCatalog}
+                    catalogLoading={gardenCropCatalogLoading}
+                    catalogError={gardenCropCatalogError}
+                    observations={gardenPlantObservations}
+                    saving={propertyRecordSaving}
+                    onSave={handleSaveGardenPlantObservation}
+                    onRemove={handleRemoveGardenPlantObservation}
                   />
 
                   <div className="stats-grid">

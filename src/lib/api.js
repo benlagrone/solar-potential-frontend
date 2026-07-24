@@ -895,6 +895,7 @@ function upsertDemoPropertyRecord({
   propertyClimate,
   roofSelection,
   gardenZones,
+  gardenPlantObservations,
 }) {
   const nextGuid = guid || createClientGuid();
   const existingRecord = demoPropertyRecords.get(nextGuid);
@@ -909,6 +910,8 @@ function upsertDemoPropertyRecord({
     roof_selection:
       roofSelection !== undefined ? roofSelection : existingRecord?.roof_selection ?? null,
     garden_zones: gardenZones ?? existingRecord?.garden_zones ?? [],
+    garden_plant_observations:
+      gardenPlantObservations ?? existingRecord?.garden_plant_observations ?? [],
     saved_solar_reports: existingRecord?.saved_solar_reports ?? [],
     stored_at: new Date().toISOString(),
   };
@@ -2733,6 +2736,7 @@ export async function upsertPropertyRecord({
   propertyClimate,
   roofSelection,
   gardenZones,
+  gardenPlantObservations,
 }) {
   if (demoMode) {
     return upsertDemoPropertyRecord({
@@ -2743,6 +2747,7 @@ export async function upsertPropertyRecord({
       propertyClimate,
       roofSelection,
       gardenZones,
+      gardenPlantObservations,
     });
   }
 
@@ -2754,6 +2759,7 @@ export async function upsertPropertyRecord({
     property_climate: propertyClimate,
     roof_selection: roofSelection,
     garden_zones: gardenZones,
+    garden_plant_observations: gardenPlantObservations,
   });
 }
 

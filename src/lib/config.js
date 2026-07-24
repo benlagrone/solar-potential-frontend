@@ -14,7 +14,7 @@ export const apiBaseUrl = normalizeUrl(
 );
 
 export const gaMeasurementId =
-  runtimeConfig.gaMeasurementId || import.meta.env.VITE_GA_MEASUREMENT_ID || "";
+  runtimeConfig.gaMeasurementId || import.meta.env.VITE_GA_MEASUREMENT_ID || "G-SZRJSTZBSV";
 
 export const demoMode = parseBoolean(
   runtimeConfig.demoMode ?? import.meta.env.VITE_DEMO_MODE ?? false,
