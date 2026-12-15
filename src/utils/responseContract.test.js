@@ -66,3 +66,19 @@ test("validateResponseIntent - validates multiple requirements", () => {
   assert.equal(typeof result.isValid, 'boolean');
   assert.ok(result.isComplete);
 });
+
+test("boundedIntentMatch - handles edge cases", () => {
+  // Test with empty strings
+  const result1 = boundedIntentMatch("", "");
+  assert.equal(result1.score, 0);
+  assert.equal(result1.confidence, 0);
+
+  // Test with null/undefined inputs
+  const result2 = boundedIntentMatch(null, "test");
+  assert.equal(result2.score, 0);
+  assert.equal(result2.confidence, 0);
+
+  const result3 = boundedIntentMatch("test", null);
+  assert.equal(result3.score, 0);
+  assert.equal(result3.confidence, 0);
+});

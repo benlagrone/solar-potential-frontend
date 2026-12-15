@@ -1,5 +1,6 @@
 import React from 'react';
 import { useGardenAnalysis } from '../lib/gardenAnalysis.js';
+import { boundedIntentMatch } from '../utils/responseContract.js';
 
 /**
  * GardenResponseBuilder component that handles bounded intent matching
@@ -56,6 +57,15 @@ export function GardenResponseBuilder({
 
   const buildResponse = () => {
     if (!gardenData || !userInput) {
+      return null;
+    }
+
+    // Validate inputs to prevent runtime errors
+    if (typeof gardenData !== 'object' || gardenData === null) {
+      return null;
+    }
+
+    if (typeof userInput !== 'object' || userInput === null) {
       return null;
     }
 

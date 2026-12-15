@@ -10,6 +10,31 @@
  * @returns {Object} Matching result with score and confidence
  */
 export function boundedIntentMatch(response, expectedIntent, maxTokens = 100) {
+  // Input validation
+  if (!response || typeof response !== 'string') {
+    return {
+      score: 0,
+      confidence: 0,
+      tokenOverlap: 0,
+      matchedTokens: [],
+      totalResponseTokens: 0,
+      totalIntentTokens: 0,
+      isMatch: false,
+    };
+  }
+
+  if (!expectedIntent || typeof expectedIntent !== 'string') {
+    return {
+      score: 0,
+      confidence: 0,
+      tokenOverlap: 0,
+      matchedTokens: [],
+      totalResponseTokens: response.trim().split(/\s+/).length,
+      totalIntentTokens: 0,
+      isMatch: false,
+    };
+  }
+
   // Simple tokenization
   const responseTokens = response.trim().split(/\s+/);
   const intentTokens = expectedIntent.trim().split(/\s+/);
